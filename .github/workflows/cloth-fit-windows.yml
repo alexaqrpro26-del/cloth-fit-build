@@ -1,0 +1,146 @@
+name: cloth-fit Windows - scientific smoke test
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      REV: 123e2440f46720b5f993c91d1705aff838aa55fb
+      VCPKG_BINARY_SOURCES: clear
+      VCPKG_MAX_CONCURRENCY: '2'
+      VCPKG_DISABLE_METRICS: '1'
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch only public scientific code at the audited revision
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init src
+          git -C src fetch --depth=1 https://github.com/Huangzizhou/cloth-fit.git $env:REV
+          git -C src checkout --detach FETCH_HEAD
+          if ((git -C src rev-parse HEAD) -ne $env:REV) { throw 'Unexpected revision' }
+          git -C src fsck --no-dangling
+          New-Item -ItemType Directory proof | Out-Null
+          $env:REV | Set-Content proof/revision.txt
+          $setup = Get-Content src/garment-data/Trex_Jacket/setup.json -Raw | ConvertFrom-Json
+          foreach ($prop in $setup.psobject.Properties) {
+            if ($prop.Name -like '*_path' -and $prop.Value -and !(Test-Path -LiteralPath ("src/garment-data/Trex_Jacket/"+$prop.Value) -PathType Leaf)) { throw $prop.Name }
+          }
+      - name: Build x64 Release with MSVC and public vcpkg dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = $PWD.Path
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Missing MSVC' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $v = $env:VCPKG_INSTALLATION_ROOT
+          if (!$v) { throw 'Missing vcpkg' }
+          & "$v\vcpkg.exe" install boost-iostreams:x64-windows tbb:x64-windows blosc:x64-windows zlib:x64-windows --clean-after-build
+          & "$v\vcpkg.exe" list | Set-Content proof/vcpkg.txt
+          cmake --version | Tee-Object proof/cmake-version.txt
+          # Only adapt build-time JSON lookup paths. No C++ or input changes.
+          @'
+
+          get_target_property(psroot polysolve_linear SOURCE_DIR)
+          foreach(pair IN ITEMS "polyfem|POLYFEM_JSON_SPEC_DIR|spec/fem" "polyfem|POLYFEM_INPUT_SPEC|spec/fem/input-spec.json" "polysolve_linear|POLYSOLVE_JSON_SPEC_DIR|spec/solve")
+            string(REPLACE "|" ";" fields "${pair}")
+            list(GET fields 0 tgt)
+            list(GET fields 1 key)
+            list(GET fields 2 rel)
+            foreach(prop IN ITEMS COMPILE_DEFINITIONS INTERFACE_COMPILE_DEFINITIONS)
+              get_target_property(defs ${tgt} ${prop})
+              if(NOT defs MATCHES "${key}=")
+                message(FATAL_ERROR "Missing expected JSON macro ${key}")
+              endif()
+              list(FILTER defs EXCLUDE REGEX "^${key}=")
+              list(APPEND defs "${key}=\"${rel}\"")
+              set_property(TARGET ${tgt} PROPERTY ${prop} "${defs}")
+            endforeach()
+          endforeach()
+          file(WRITE "${CMAKE_BINARY_DIR}/psroot.txt" "${psroot}")
+          '@ | Add-Content src/CMakeLists.txt
+          git -C src diff -- CMakeLists.txt | Set-Content proof/paths.diff
+          $flags = @('-DCMAKE_BUILD_TYPE=Release','-DCMAKE_POLICY_VERSION_MINIMUM=3.5','-DPOLYFEM_WITH_TESTS=OFF','-DPOLYFEM_WITH_CCACHE=OFF','-DPOLYFEM_THREADING=TBB','-DPOLYSOLVE_WITH_CHOLMOD=OFF','-DOPENVDB_CORE_STATIC=ON','-DOPENVDB_CORE_SHARED=OFF','-DOPENVDB_BUILD_BINARIES=OFF','-DVCPKG_TARGET_TRIPLET=x64-windows',"-DCMAKE_TOOLCHAIN_FILE=$v/scripts/buildsystems/vcpkg.cmake")
+          cmake -S src -B build -G Ninja @flags
+          cmake --build build --target PolyFEM_bin --parallel 2
+          if (git -C src diff --name-only -- src garment-data) { throw 'Scientific sources changed' }
+          $exe = Get-ChildItem build -Recurse -Filter PolyFEM_bin.exe -File | Select-Object -First 1
+          if (!$exe) { throw 'Missing binary' }
+          New-Item -ItemType Directory kit/spec/solve -Force | Out-Null
+          Copy-Item $exe.FullName kit/
+          Copy-Item src/LICENSE kit/
+          New-Item -ItemType Directory kit/notices | Out-Null
+          foreach ($f in (Get-ChildItem "$v/installed/x64-windows/share" -Recurse -Filter copyright -File)) {
+            Copy-Item $f.FullName ("kit/notices/"+$f.Directory.Name+".txt")
+          }
+          foreach ($f in (Get-ChildItem build -Recurse -File -Include LICENSE*,COPYING*,NOTICE* | Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE)([._-].*)?$' })) {
+            $label=([IO.Path]::GetRelativePath("$root/build",$f.FullName) -replace '[^a-zA-Z0-9.-]','_')
+            Copy-Item $f.FullName ("kit/notices/"+$label)
+          }
+          Copy-Item src/json-specs kit/spec/fem -Recurse
+          $psroot = (Get-Content build/psroot.txt -Raw).Trim()
+          Get-ChildItem -LiteralPath $psroot -Recurse -Filter *.json -File | ForEach-Object {
+            $dst = Join-Path "$root/kit/spec/solve" ([IO.Path]::GetRelativePath($psroot,$_.FullName))
+            New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+            Copy-Item -LiteralPath $_.FullName -Destination $dst
+          }
+          $libs = @{}
+          foreach ($dir in @("$v/installed/x64-windows/bin","$root/build",$exe.DirectoryName)) {
+            Get-ChildItem $dir -Filter *.dll -Recurse -File | ForEach-Object { $libs[$_.Name]=$_.FullName }
+          }
+          function Copy-LinkedLibraries([string]$file) {
+            $lines = & dumpbin /nologo /dependents $file
+            foreach ($line in $lines) {
+              $dll = $line.Trim()
+              if ($dll -notmatch '^[\w.+-]+\.dll$' -or (Test-Path "kit/$dll")) { continue }
+              if ($libs.ContainsKey($dll)) {
+                Copy-Item -LiteralPath $libs[$dll] -Destination "kit/$dll"
+                Copy-LinkedLibraries "kit/$dll"
+              }
+            }
+          }
+          Copy-LinkedLibraries 'kit/PolyFEM_bin.exe'
+          Get-ChildItem kit -Recurse -File | Get-FileHash | Select-Object Hash,@{n='File';e={[IO.Path]::GetRelativePath("$root/kit",$_.Path)}} | Export-Csv proof/hashes.csv -NoTypeInformation
+      - name: Run original Trex_Jacket with relocated runtime
+        timeout-minutes: 50
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root=$PWD.Path
+          $test = Join-Path $env:RUNNER_TEMP 'scientific-test'
+          Copy-Item src/garment-data $test -Recurse
+          Copy-Item kit/* "$test/Trex_Jacket" -Recurse
+          Set-Location "$test/Trex_Jacket"
+          $env:PATH="$env:SystemRoot\System32;$env:SystemRoot"
+          New-Item -ItemType Directory result | Out-Null
+          & .\PolyFEM_bin.exe -j setup.json --max_threads 2 -o result *> "$root/proof/example.log"
+          if ($LASTEXITCODE -ne 0) { throw "Solver exit $LASTEXITCODE" }
+          $steps = @(Get-ChildItem result -Recurse -Filter 'step_garment_*.obj' | Sort-Object {[int]($_.BaseName.Split('_')[-1])})
+          if (!$steps.Count -or $steps[-1].BaseName -eq 'step_garment_0') { throw 'No optimization steps' }
+          $last = $steps[-1].FullName
+          $vertices = @(Select-String -Path $last -Pattern '^v\s+')
+          if (!$vertices.Count -or ($vertices -match '(?i)\b(nan|inf)\b') -or !(Select-String -Path $last -Pattern '^f\s+' -Quiet)) { throw 'Invalid OBJ' }
+          "steps=$($steps.Count) final=$($steps[-1].Name) vertices=$($vertices.Count)" | Set-Content "$root/proof/result.txt"
+          Copy-Item -LiteralPath $last -Destination "$root/proof/"
+      - name: Keep diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: scientific-evidence
+          path: proof/
+          retention-days: 1
+      - name: Keep tested runtime only on success
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cloth-fit-win64-experimental
+          path: kit/
+          if-no-files-found: error
+          retention-days: 1
