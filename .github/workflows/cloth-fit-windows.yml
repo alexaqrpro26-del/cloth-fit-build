@@ -69,8 +69,8 @@ jobs:
           file(WRITE "${CMAKE_BINARY_DIR}/psroot.txt" "${psroot}")
           '@ | Add-Content src/CMakeLists.txt
           git -C src diff -- CMakeLists.txt | Set-Content proof/paths.diff
-          $flags = @('-DCMAKE_BUILD_TYPE=Release','-DCMAKE_POLICY_VERSION_MINIMUM=3.5','-DPOLYFEM_WITH_TESTS=OFF','-DPOLYFEM_WITH_CCACHE=OFF','-DPOLYFEM_THREADING=TBB','-DPOLYSOLVE_WITH_CHOLMOD=OFF','-DOPENVDB_CORE_STATIC=ON','-DOPENVDB_CORE_SHARED=OFF','-DOPENVDB_BUILD_BINARIES=OFF','-DVCPKG_TARGET_TRIPLET=x64-windows',"-DCMAKE_TOOLCHAIN_FILE=$v/scripts/buildsystems/vcpkg.cmake")
-          cmake -S src -B build -G Ninja @flags
+          $flags = @('-DCMAKE_BUILD_TYPE=Release','-DCMAKE_POLICY_VERSION_MINIMUM=3.5','-DCMAKE_POLICY_DEFAULT_CMP0091=NEW','-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL','-DPOLYFEM_WITH_TESTS=OFF','-DPOLYFEM_WITH_CCACHE=OFF','-DPOLYFEM_THREADING=TBB','-DPOLYSOLVE_WITH_CHOLMOD=OFF','-DOPENVDB_CORE_STATIC=ON','-DOPENVDB_CORE_SHARED=OFF','-DOPENVDB_BUILD_BINARIES=OFF','-DVCPKG_TARGET_TRIPLET=x64-windows',"-DCMAKE_TOOLCHAIN_FILE=$v/scripts/buildsystems/vcpkg.cmake")
+          $env:_CL_ = '/MD'cmake -S src -B build -G Ninja @flags
           cmake --build build --target PolyFEM_bin --parallel 2
           if (git -C src diff --name-only -- src garment-data) { throw 'Scientific sources changed' }
           $exe = Get-ChildItem build -Recurse -Filter PolyFEM_bin.exe -File | Select-Object -First 1
