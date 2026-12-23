@@ -44,7 +44,7 @@ jobs:
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           $v = $env:VCPKG_INSTALLATION_ROOT
           if (!$v) { throw 'Missing vcpkg' }
-          & "$v\vcpkg.exe" install boost-iostreams:x64-windows tbb:x64-windows blosc:x64-windows zlib:x64-windows --clean-after-build
+          & "$v\vcpkg.exe" install boost-iostreams:x64-windows boost-interprocess:x64-windows tbb:x64-windows blosc:x64-windows zlib:x64-windows --clean-after-build
           & "$v\vcpkg.exe" list | Set-Content proof/vcpkg.txt
           cmake --version | Tee-Object proof/cmake-version.txt
           # Only adapt build-time JSON lookup paths. No C++ or input changes.
