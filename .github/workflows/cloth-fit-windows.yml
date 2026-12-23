@@ -47,6 +47,12 @@ jobs:
           & "$v\vcpkg.exe" install boost-iostreams:x64-windows boost-interprocess:x64-windows tbb:x64-windows blosc:x64-windows zlib:x64-windows --clean-after-build
           & "$v\vcpkg.exe" list | Set-Content proof/vcpkg.txt
           cmake --version | Tee-Object proof/cmake-version.txt
+          # Import the single vcpkg TBB before any dependency recipe runs.
+          @'
+          if(NOT TARGET TBB::tbb)
+            find_package(TBB CONFIG REQUIRED GLOBAL COMPONENTS tbb)
+          endif()
+          '@ | Set-Content "$root/tbb-provider.cmake"
           # Only adapt build-time JSON lookup paths. No C++ or input changes.
           @'
 
@@ -69,9 +75,13 @@ jobs:
           file(WRITE "${CMAKE_BINARY_DIR}/psroot.txt" "${psroot}")
           '@ | Add-Content src/CMakeLists.txt
           git -C src diff -- CMakeLists.txt | Set-Content proof/paths.diff
-          $flags = @('-DCMAKE_BUILD_TYPE=Release','-DCMAKE_POLICY_VERSION_MINIMUM=3.5','-DCMAKE_POLICY_DEFAULT_CMP0091=NEW','-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL','-DPOLYFEM_WITH_TESTS=OFF','-DPOLYFEM_WITH_CCACHE=OFF','-DPOLYFEM_THREADING=TBB','-DPOLYSOLVE_WITH_CHOLMOD=OFF','-DOPENVDB_CORE_STATIC=ON','-DOPENVDB_CORE_SHARED=OFF','-DOPENVDB_BUILD_BINARIES=OFF','-DVCPKG_TARGET_TRIPLET=x64-windows',"-DCMAKE_TOOLCHAIN_FILE=$v/scripts/buildsystems/vcpkg.cmake")
+          $flags = @('-DCMAKE_BUILD_TYPE=Release','-DCMAKE_POLICY_VERSION_MINIMUM=3.5','-DCMAKE_POLICY_DEFAULT_CMP0091=NEW','-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL','-DPOLYFEM_WITH_TESTS=OFF','-DPOLYFEM_WITH_CCACHE=OFF','-DPOLYFEM_THREADING=TBB','-DPOLYSOLVE_WITH_CHOLMOD=OFF','-DOPENVDB_CORE_STATIC=ON','-DOPENVDB_CORE_SHARED=OFF','-DOPENVDB_BUILD_BINARIES=OFF','-DVCPKG_TARGET_TRIPLET=x64-windows',"-DCMAKE_TOOLCHAIN_FILE=$v/scripts/buildsystems/vcpkg.cmake","-DCMAKE_PROJECT_INCLUDE=$root/tbb-provider.cmake","-DTBB_DIR=$v/installed/x64-windows/share/tbb")
           $env:_CL_ = '/MD'
           cmake -S src -B build -G Ninja @flags
+          # Fail early if a second TBB is still scheduled for the executable.
+          $commands = @(ninja -C build -t commands PolyFEM_bin)
+          $commands | Set-Content proof/build-commands.txt
+          if ($commands -match '(?i)onetbb-build[\\/]') { throw 'Duplicate bundled oneTBB still present; inspect build-commands.txt' }
           cmake --build build --target PolyFEM_bin --parallel 2
           if (git -C src diff --name-only -- src garment-data) { throw 'Scientific sources changed' }
           $exe = Get-ChildItem build -Recurse -Filter PolyFEM_bin.exe -File | Select-Object -First 1
@@ -109,7 +119,9 @@ jobs:
               }
             }
           }
-          Copy-LinkedLibraries 'kit/PolyFEM_bin.exe'
+          # Prefer the audited vcpkg Release TBB DLLs over any other copy.
+          Get-ChildItem "$v/installed/x64-windows/bin" -Filter 'tbb*.dll' -File | ForEach-Object { $libs[$_.Name]=$_.FullName }
+          Copy-LinkedLibraries 'kit/PolyFEM_bin.exe' 
           Get-ChildItem kit -Recurse -File | Get-FileHash | Select-Object Hash,@{n='File';e={[IO.Path]::GetRelativePath("$root/kit",$_.Path)}} | Export-Csv proof/hashes.csv -NoTypeInformation
       - name: Run original Trex_Jacket with relocated runtime
         timeout-minutes: 50
